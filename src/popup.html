@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <title>نمای یکپارچه رزروهای تغذیه</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="popup-header">
+    <div class="popup-title">🍽️ تغذیه دانشگاه تهران</div>
+    <div class="popup-subtitle" id="week-label">در حال بارگذاری...</div>
+  </header>
+
+  <main class="popup-main">
+    <div class="popup-actions">
+      <button type="button" id="btn-refresh" class="btn-primary">🔄 به‌روزرسانی</button>
+      <a href="https://dining2.ut.ac.ir/Reserves" target="_blank" rel="noopener" class="btn-secondary">باز کردن سامانه رزرو</a>
+    </div>
+
+    <section class="popup-summary" id="summary-container">
+      <div class="empty-msg">هنوز اطلاعاتی ثبت نشده است. وارد صفحه رزرو سامانه تغذیه شوید.</div>
+    </section>
+
+    <details class="popup-filters" id="filters-section" hidden>
+      <summary class="section-title">⚙️ گروه‌های فعال برای بررسی خودکار</summary>
+      <div id="filters-list" class="filters-list"></div>
+    </details>
+  </main>
+
+  <script src="parser.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

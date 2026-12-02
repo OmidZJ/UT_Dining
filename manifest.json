@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "UT Dining - نمای یکپارچه رزروهای تغذیه",
+  "short_name": "UT Dining",
+  "version": "1.0.0",
+  "description": "نمایش یکپارچه تمام رزروهای غذا در همه سلف‌ها و رستوران‌های سامانه تغذیه دانشگاه تهران (dining2.ut.ac.ir)",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://dining2.ut.ac.ir/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "fonts/Vazirmatn.woff2"
+      ],
+      "matches": [
+        "https://dining2.ut.ac.ir/*"
+      ]
+    }
+  ],
+  "action": {
+    "default_title": "نمای یکپارچه رزروهای تغذیه دانشگاه تهران",
+    "default_popup": "src/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://dining2.ut.ac.ir/Reserves*",
+        "https://dining2.ut.ac.ir/reserves*"
+      ],
+      "css": [
+        "src/content.css"
+      ],
+      "js": [
+        "src/parser.js",
+        "src/api.js",
+        "src/content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
