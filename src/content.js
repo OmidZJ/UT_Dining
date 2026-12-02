@@ -943,8 +943,7 @@
         ? window.__UTD_FONT_DATA_URL__
         : typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.getURL
         ? chrome.runtime.getURL('fonts/Vazirmatn.woff2')
-        : '';
-    if (!fontUrl) return;
+        : 'https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/fonts/webfonts/Vazirmatn%5Bwght%5D.woff2';
     const style = document.createElement('style');
     style.id = 'utd-font-face';
     style.textContent = `
@@ -964,6 +963,12 @@
     await loadSettings();
     readActiveContext();
     if (state.groups.length === 0) return;
+
+    window.__UTD_REFRESH__ = () => {
+      const panel = document.getElementById('utd-summary-panel');
+      if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      runScan({ forceRefresh: true });
+    };
 
     state.lastDomSignature = computeDomSignature();
     renderSummaryPanel();

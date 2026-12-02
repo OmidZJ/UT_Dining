@@ -36,4 +36,9 @@
 2. فایل `dist/ut-dining-extension.zip` را به گوشی منتقل کنید.
 3. در بخش **Extensions** مرورگر، **Developer mode** را روشن کنید و با گزینه **+ (from .zip/.crx/.user.js)** فایل زیپ را انتخاب کنید.
 
+### روش ۳: بدون نصب هیچ افزونه‌ای در Chrome عادی موبایل (Bookmarklet)
+1. فایل `dist/install-bookmarklet.html` را در Chrome کامپیوتر باز کنید و دکمه `UT Dining` را به نوار بوکمارک بکشید (با فعال بودن Chrome Sync خودکار به کروم گوشی هم می‌رود)، **یا** کد داخل `dist/ut-dining-bookmarklet.txt` (یا کد کوتاه داخل `install-bookmarklet.html`) را کپی کنید.
+2. روی کروم گوشی یک صفحه را بوکمارک کنید، وارد **Edit** همان بوکمارک شوید، اسمش را بگذارید `UT Dining` و در بخش **URL** کد `javascript:...` را جایگزین کنید.
+3. هر بار که وارد `https://dining2.ut.ac.ir/Reserves` شدید، روی **نوار آدرس بالای مرورگر** بزنید، `UT Dining` را تایپ کنید و روی پیشنهاد دارای ستاره (★) بزنید تا پنل یکپارچه روی صفحه اجرا شود.
+
 > برای بازسازی خروجی‌های اندروید پس از تغییر کدها، دستور `node scripts/build-android.js` را اجرا کنید.
