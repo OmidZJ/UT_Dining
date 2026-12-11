@@ -2,11 +2,10 @@
   'use strict';
 
   const Parser = root.UTDiningParser;
-  const CACHE_PREFIX = 'ut_dining_cache_v4:';
-  const REST_LIST_CACHE_KEY = 'ut_dining_rest_lists_v2';
-  const REST_LIST_TTL_MS = 24 * 60 * 60 * 1000;
+  const CACHE_PREFIX = 'ut_dining_cache_v5:';
   const SCAN_CONCURRENCY = 3;
 
+  // Per-page-load restaurant list cache (tokens rotate on full page reload, so keep in memory).
   const memoryRestLists = new Map();
 
   function encodeForm(params) {
@@ -15,6 +14,24 @@
       usp.append(k, String(v));
     }
     return usp.toString();
+  }
+
+  function isLegacyNumericId(val) {
+    return /^\d+$/.test(String(val || '').trim());
+  }
+
+  function buildGroupPayload(groupTokenOrId) {
+    const val = String(groupTokenOrId || '');
+    return isLegacyNumericId(val) ? { personGroupId: val } : { personGroupToken: val };
+  }
+
+  function buildReservePayload(groupTokenOrId, restTokenOrId) {
+    const gVal = String(groupTokenOrId || '');
+    const rVal = String(restTokenOrId || '');
+    if (isLegacyNumericId(gVal) && isLegacyNumericId(rVal)) {
+      return { personGroupId: gVal, restId: rVal, isKiosk: 'false' };
+    }
+    return { personGroupToken: gVal, restaurantToken: rVal, isKiosk: 'false' };
   }
 
   async function postForm(url, params, signal) {
@@ -35,37 +52,18 @@
     return res;
   }
 
-  function loadStoredRestLists() {
-    for (const store of [
-      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
-      typeof localStorage !== 'undefined' ? localStorage : null
-    ]) {
-      if (!store) continue;
-      try {
-        const raw = store.getItem(REST_LIST_CACHE_KEY);
-        if (!raw) continue;
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') return parsed;
-      } catch {
-        // Ignore parse/storage errors
-      }
-    }
-    return {};
-  }
+  function normalizeRestaurantList(groupKey, data) {
+    if (!Array.isArray(data)) return [];
+    const list = data
+      .filter((item) => item && !item.HasError && (item.Token != null || item.token != null || item.id != null))
+      .map((item) => ({
+        id: String(item.Token ?? item.token ?? item.id),
+        name: Parser.cleanText(item.Name ?? item.name ?? item.value ?? '')
+      }))
+      .filter((item) => item.id && item.name);
 
-  function saveStoredRestLists(mapObj) {
-    const serialized = JSON.stringify(mapObj);
-    for (const store of [
-      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
-      typeof localStorage !== 'undefined' ? localStorage : null
-    ]) {
-      if (!store) continue;
-      try {
-        store.setItem(REST_LIST_CACHE_KEY, serialized);
-      } catch {
-        // Ignore quota errors
-      }
-    }
+    memoryRestLists.set(groupKey, list);
+    return list;
   }
 
   async function fetchRestaurantsByGroup(groupId, { force = false, signal } = {}) {
@@ -74,25 +72,11 @@
       return memoryRestLists.get(key);
     }
 
-    if (!force) {
-      const stored = loadStoredRestLists();
-      const entry = stored[key];
-      if (Array.isArray(entry)) {
-        memoryRestLists.set(key, entry);
-        return entry;
-      }
-      if (
-        entry &&
-        Array.isArray(entry.list) &&
-        typeof entry.updatedAt === 'number' &&
-        Date.now() - entry.updatedAt < REST_LIST_TTL_MS
-      ) {
-        memoryRestLists.set(key, entry.list);
-        return entry.list;
-      }
-    }
-
-    const res = await postForm('/Reserves/GetRestaurantByPersonGroup', { personGroupId: key }, signal);
+    const res = await postForm(
+      '/Reserves/GetRestaurantByPersonGroup',
+      buildGroupPayload(key),
+      signal
+    );
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
       const text = await res.text();
@@ -108,31 +92,10 @@
     return normalizeRestaurantList(key, data);
   }
 
-  function normalizeRestaurantList(groupKey, data) {
-    if (!Array.isArray(data)) return [];
-    const list = data
-      .filter((item) => item && item.id != null && !item.HasError)
-      .map((item) => ({
-        id: String(item.id),
-        name: Parser.cleanText(item.value || '')
-      }))
-      .filter((item) => item.id && item.name);
-
-    memoryRestLists.set(groupKey, list);
-    const stored = loadStoredRestLists();
-    stored[groupKey] = { list, updatedAt: Date.now() };
-    saveStoredRestLists(stored);
-    return list;
-  }
-
   async function fetchReservePage(groupId, restId, signal) {
     const res = await postForm(
       '/Reserves/GetReservePage',
-      {
-        personGroupId: String(groupId),
-        restId: String(restId),
-        isKiosk: 'false'
-      },
+      buildReservePayload(groupId, restId),
       signal
     );
 
@@ -151,14 +114,19 @@
     return html;
   }
 
-  function getWeekCacheKey(studentKey, weekKey) {
-    return `${CACHE_PREFIX}${studentKey}:${weekKey}`;
+  function getSessionSalt(groups) {
+    if (!Array.isArray(groups) || groups.length === 0) return 's0';
+    return String(groups[0].id || 's0').slice(0, 16);
   }
 
-  function readWeekCache(studentKey, weekKey) {
+  function getWeekCacheKey(studentKey, sessionSalt, weekKey) {
+    return `${CACHE_PREFIX}${studentKey}:${sessionSalt}:${weekKey}`;
+  }
+
+  function readWeekCache(studentKey, sessionSalt, weekKey) {
     if (!weekKey) return null;
     try {
-      const raw = sessionStorage.getItem(getWeekCacheKey(studentKey, weekKey));
+      const raw = sessionStorage.getItem(getWeekCacheKey(studentKey, sessionSalt, weekKey));
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.restaurants) return null;
@@ -168,10 +136,10 @@
     }
   }
 
-  function writeWeekCache(studentKey, weekKey, payload) {
+  function writeWeekCache(studentKey, sessionSalt, weekKey, payload) {
     if (!weekKey) return;
     try {
-      sessionStorage.setItem(getWeekCacheKey(studentKey, weekKey), JSON.stringify(payload));
+      sessionStorage.setItem(getWeekCacheKey(studentKey, sessionSalt, weekKey), JSON.stringify(payload));
     } catch {
       // Ignore quota errors
     }
@@ -219,7 +187,7 @@
 
   /**
    * Scans all enabled person groups and restaurants for the current session week.
-   * Uses bounded concurrency (SCAN_CONCURRENCY) to keep mobile scanning fast and safe.
+   * Uses bounded concurrency (SCAN_CONCURRENCY) and per-session token payloads.
    */
   async function scanAllReservations({
     studentKey,
@@ -232,6 +200,7 @@
     onPartialUpdate,
     signal
   }) {
+    const sessionSalt = getSessionSalt(groups);
     let { weekKey, dates } = activeDoc ? Parser.parseWeekDates(activeDoc) : { weekKey: '', dates: [] };
 
     // If active restaurant is selected, parse live DOM immediately.
@@ -256,20 +225,21 @@
 
     // Check cache when we already know weekKey and aren't forcing a refresh.
     if (!forceRefresh && weekKey) {
-      const cached = readWeekCache(studentKey, weekKey);
+      const cached = readWeekCache(studentKey, sessionSalt, weekKey);
       if (cached && cached.complete) {
         if (activeParsed && activeGroupId && activeRestId) {
           cached.restaurants[`${activeGroupId}:${activeRestId}`] = {
             reservations: activeParsed.reservations,
             updatedAt: Date.now()
           };
-          writeWeekCache(studentKey, weekKey, cached);
+          writeWeekCache(studentKey, sessionSalt, weekKey, cached);
         }
         return {
           weekKey: cached.weekKey,
           dates: cached.dates,
           reservations: flattenCacheRestaurants(cached),
-          fromCache: true
+          fromCache: true,
+          partialErrors: 0
         };
       }
     }
@@ -289,8 +259,9 @@
       };
     }
 
-    // Step 1: Resolve restaurants for all enabled groups (bounded concurrency).
+    // Step 1: Resolve restaurants for all enabled groups (bounded concurrency, error-isolated).
     let groupsDone = 0;
+    let failedGroups = 0;
     if (onProgress) {
       onProgress({
         phase: 'groups',
@@ -303,20 +274,32 @@
       groups,
       SCAN_CONCURRENCY,
       async (group) => {
-        const rests = await fetchRestaurantsByGroup(group.id, { force: forceRefresh, signal });
-        groupsDone += 1;
-        if (onProgress) {
-          onProgress({
-            phase: 'groups',
-            done: groupsDone,
-            total: groups.length,
-            label: `دریافت گروه‌ها (${groupsDone}/${groups.length})...`
-          });
+        try {
+          return await fetchRestaurantsByGroup(group.id, { force: forceRefresh, signal });
+        } catch (err) {
+          if (err && (err.name === 'AbortError' || err.message === 'SESSION_EXPIRED')) {
+            throw err;
+          }
+          failedGroups += 1;
+          return [];
+        } finally {
+          groupsDone += 1;
+          if (onProgress) {
+            onProgress({
+              phase: 'groups',
+              done: groupsDone,
+              total: groups.length,
+              label: `دریافت گروه‌ها (${groupsDone}/${groups.length})...`
+            });
+          }
         }
-        return rests;
       },
       signal
     );
+
+    if (failedGroups === groups.length && !activeParsed) {
+      throw new Error('ALL_GROUPS_FAILED');
+    }
 
     const targets = [];
     groups.forEach((group, gi) => {
@@ -339,6 +322,7 @@
     // Step 2: Fetch restaurants with bounded concurrency for current session week.
     let didFetchOther = false;
     let completed = 0;
+    let failedTargets = 0;
 
     async function processTarget({ group, rest }) {
       try {
@@ -376,7 +360,7 @@
       } catch (err) {
         if (err && err.name === 'AbortError') throw err;
         if (err && err.message === 'SESSION_EXPIRED') throw err;
-        // Skip single restaurant failure without aborting the rest of the scan.
+        failedTargets += 1;
       } finally {
         completed += 1;
         if (onProgress) {
@@ -396,7 +380,7 @@
       await processTarget(targets[0]);
       remainingTargets = targets.slice(1);
       if (cacheState.weekKey) {
-        const lateCached = readWeekCache(studentKey, cacheState.weekKey);
+        const lateCached = readWeekCache(studentKey, sessionSalt, cacheState.weekKey);
         if (lateCached && lateCached.complete) {
           if (didFetchOther && activeGroupId && activeRestId) {
             try {
@@ -409,13 +393,18 @@
             weekKey: lateCached.weekKey,
             dates: lateCached.dates,
             reservations: flattenCacheRestaurants(lateCached),
-            fromCache: true
+            fromCache: true,
+            partialErrors: 0
           };
         }
       }
     }
 
     await runWithConcurrency(remainingTargets, SCAN_CONCURRENCY, processTarget, signal);
+
+    if (targets.length > 0 && failedTargets === targets.length && !activeParsed) {
+      throw new Error('ALL_TARGETS_FAILED');
+    }
 
     // Step 3: Re-sync server session with currently viewed restaurant (without touching DOM).
     if (didFetchOther && activeGroupId && activeRestId) {
@@ -427,17 +416,19 @@
       }
     }
 
-    cacheState.complete = true;
+    const totalErrors = failedGroups + failedTargets;
+    cacheState.complete = totalErrors === 0;
     cacheState.updatedAt = Date.now();
-    if (cacheState.weekKey) {
-      writeWeekCache(studentKey, cacheState.weekKey, cacheState);
+    if (cacheState.weekKey && cacheState.complete) {
+      writeWeekCache(studentKey, sessionSalt, cacheState.weekKey, cacheState);
     }
 
     return {
       weekKey: cacheState.weekKey,
       dates: cacheState.dates,
       reservations: flattenCacheRestaurants(cacheState),
-      fromCache: false
+      fromCache: false,
+      partialErrors: totalErrors
     };
   }
 
@@ -450,15 +441,7 @@
   async function switchSessionWeek(direction, groupId, restId, signal) {
     const endpoint = WEEK_ENDPOINTS[direction];
     if (!endpoint) throw new Error(`Unknown week direction: ${direction}`);
-    const res = await postForm(
-      endpoint,
-      {
-        personGroupId: String(groupId),
-        restId: String(restId),
-        isKiosk: 'false'
-      },
-      signal
-    );
+    const res = await postForm(endpoint, buildReservePayload(groupId, restId), signal);
     const html = await res.text();
     if (!html || (!html.includes('summeryTable') && !html.includes('MealDiv'))) {
       if (html.toLowerCase().includes('login') || html.toLowerCase().includes('password')) {
@@ -468,16 +451,17 @@
     return html;
   }
 
-  function updateSingleRestaurantInCache(studentKey, weekKey, groupId, restId, reservations) {
+  function updateSingleRestaurantInCache(studentKey, groups, weekKey, groupId, restId, reservations) {
     if (!weekKey || !groupId || !restId) return null;
-    const cached = readWeekCache(studentKey, weekKey);
+    const sessionSalt = getSessionSalt(groups);
+    const cached = readWeekCache(studentKey, sessionSalt, weekKey);
     if (!cached) return null;
     cached.restaurants[`${groupId}:${restId}`] = {
       reservations,
       updatedAt: Date.now()
     };
     cached.updatedAt = Date.now();
-    writeWeekCache(studentKey, weekKey, cached);
+    writeWeekCache(studentKey, sessionSalt, weekKey, cached);
     return {
       weekKey: cached.weekKey,
       dates: cached.dates,
@@ -485,14 +469,22 @@
     };
   }
 
+  function clearMemoryCaches() {
+    memoryRestLists.clear();
+  }
+
   root.UTDiningApi = {
+    buildGroupPayload,
+    buildReservePayload,
     fetchRestaurantsByGroup,
     fetchReservePage,
     switchSessionWeek,
+    getSessionSalt,
     readWeekCache,
     writeWeekCache,
     scanAllReservations,
     updateSingleRestaurantInCache,
-    runWithConcurrency
+    runWithConcurrency,
+    clearMemoryCaches
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);

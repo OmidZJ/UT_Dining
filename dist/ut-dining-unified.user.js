@@ -598,11 +598,10 @@
   'use strict';
 
   const Parser = root.UTDiningParser;
-  const CACHE_PREFIX = 'ut_dining_cache_v4:';
-  const REST_LIST_CACHE_KEY = 'ut_dining_rest_lists_v2';
-  const REST_LIST_TTL_MS = 24 * 60 * 60 * 1000;
+  const CACHE_PREFIX = 'ut_dining_cache_v5:';
   const SCAN_CONCURRENCY = 3;
 
+  // Per-page-load restaurant list cache (tokens rotate on full page reload, so keep in memory).
   const memoryRestLists = new Map();
 
   function encodeForm(params) {
@@ -611,6 +610,24 @@
       usp.append(k, String(v));
     }
     return usp.toString();
+  }
+
+  function isLegacyNumericId(val) {
+    return /^\d+$/.test(String(val || '').trim());
+  }
+
+  function buildGroupPayload(groupTokenOrId) {
+    const val = String(groupTokenOrId || '');
+    return isLegacyNumericId(val) ? { personGroupId: val } : { personGroupToken: val };
+  }
+
+  function buildReservePayload(groupTokenOrId, restTokenOrId) {
+    const gVal = String(groupTokenOrId || '');
+    const rVal = String(restTokenOrId || '');
+    if (isLegacyNumericId(gVal) && isLegacyNumericId(rVal)) {
+      return { personGroupId: gVal, restId: rVal, isKiosk: 'false' };
+    }
+    return { personGroupToken: gVal, restaurantToken: rVal, isKiosk: 'false' };
   }
 
   async function postForm(url, params, signal) {
@@ -631,37 +648,18 @@
     return res;
   }
 
-  function loadStoredRestLists() {
-    for (const store of [
-      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
-      typeof localStorage !== 'undefined' ? localStorage : null
-    ]) {
-      if (!store) continue;
-      try {
-        const raw = store.getItem(REST_LIST_CACHE_KEY);
-        if (!raw) continue;
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') return parsed;
-      } catch {
-        // Ignore parse/storage errors
-      }
-    }
-    return {};
-  }
+  function normalizeRestaurantList(groupKey, data) {
+    if (!Array.isArray(data)) return [];
+    const list = data
+      .filter((item) => item && !item.HasError && (item.Token != null || item.token != null || item.id != null))
+      .map((item) => ({
+        id: String(item.Token ?? item.token ?? item.id),
+        name: Parser.cleanText(item.Name ?? item.name ?? item.value ?? '')
+      }))
+      .filter((item) => item.id && item.name);
 
-  function saveStoredRestLists(mapObj) {
-    const serialized = JSON.stringify(mapObj);
-    for (const store of [
-      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
-      typeof localStorage !== 'undefined' ? localStorage : null
-    ]) {
-      if (!store) continue;
-      try {
-        store.setItem(REST_LIST_CACHE_KEY, serialized);
-      } catch {
-        // Ignore quota errors
-      }
-    }
+    memoryRestLists.set(groupKey, list);
+    return list;
   }
 
   async function fetchRestaurantsByGroup(groupId, { force = false, signal } = {}) {
@@ -670,25 +668,11 @@
       return memoryRestLists.get(key);
     }
 
-    if (!force) {
-      const stored = loadStoredRestLists();
-      const entry = stored[key];
-      if (Array.isArray(entry)) {
-        memoryRestLists.set(key, entry);
-        return entry;
-      }
-      if (
-        entry &&
-        Array.isArray(entry.list) &&
-        typeof entry.updatedAt === 'number' &&
-        Date.now() - entry.updatedAt < REST_LIST_TTL_MS
-      ) {
-        memoryRestLists.set(key, entry.list);
-        return entry.list;
-      }
-    }
-
-    const res = await postForm('/Reserves/GetRestaurantByPersonGroup', { personGroupId: key }, signal);
+    const res = await postForm(
+      '/Reserves/GetRestaurantByPersonGroup',
+      buildGroupPayload(key),
+      signal
+    );
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
       const text = await res.text();
@@ -704,31 +688,10 @@
     return normalizeRestaurantList(key, data);
   }
 
-  function normalizeRestaurantList(groupKey, data) {
-    if (!Array.isArray(data)) return [];
-    const list = data
-      .filter((item) => item && item.id != null && !item.HasError)
-      .map((item) => ({
-        id: String(item.id),
-        name: Parser.cleanText(item.value || '')
-      }))
-      .filter((item) => item.id && item.name);
-
-    memoryRestLists.set(groupKey, list);
-    const stored = loadStoredRestLists();
-    stored[groupKey] = { list, updatedAt: Date.now() };
-    saveStoredRestLists(stored);
-    return list;
-  }
-
   async function fetchReservePage(groupId, restId, signal) {
     const res = await postForm(
       '/Reserves/GetReservePage',
-      {
-        personGroupId: String(groupId),
-        restId: String(restId),
-        isKiosk: 'false'
-      },
+      buildReservePayload(groupId, restId),
       signal
     );
 
@@ -747,14 +710,19 @@
     return html;
   }
 
-  function getWeekCacheKey(studentKey, weekKey) {
-    return `${CACHE_PREFIX}${studentKey}:${weekKey}`;
+  function getSessionSalt(groups) {
+    if (!Array.isArray(groups) || groups.length === 0) return 's0';
+    return String(groups[0].id || 's0').slice(0, 16);
   }
 
-  function readWeekCache(studentKey, weekKey) {
+  function getWeekCacheKey(studentKey, sessionSalt, weekKey) {
+    return `${CACHE_PREFIX}${studentKey}:${sessionSalt}:${weekKey}`;
+  }
+
+  function readWeekCache(studentKey, sessionSalt, weekKey) {
     if (!weekKey) return null;
     try {
-      const raw = sessionStorage.getItem(getWeekCacheKey(studentKey, weekKey));
+      const raw = sessionStorage.getItem(getWeekCacheKey(studentKey, sessionSalt, weekKey));
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed || !parsed.restaurants) return null;
@@ -764,10 +732,10 @@
     }
   }
 
-  function writeWeekCache(studentKey, weekKey, payload) {
+  function writeWeekCache(studentKey, sessionSalt, weekKey, payload) {
     if (!weekKey) return;
     try {
-      sessionStorage.setItem(getWeekCacheKey(studentKey, weekKey), JSON.stringify(payload));
+      sessionStorage.setItem(getWeekCacheKey(studentKey, sessionSalt, weekKey), JSON.stringify(payload));
     } catch {
       // Ignore quota errors
     }
@@ -815,7 +783,7 @@
 
   /**
    * Scans all enabled person groups and restaurants for the current session week.
-   * Uses bounded concurrency (SCAN_CONCURRENCY) to keep mobile scanning fast and safe.
+   * Uses bounded concurrency (SCAN_CONCURRENCY) and per-session token payloads.
    */
   async function scanAllReservations({
     studentKey,
@@ -828,6 +796,7 @@
     onPartialUpdate,
     signal
   }) {
+    const sessionSalt = getSessionSalt(groups);
     let { weekKey, dates } = activeDoc ? Parser.parseWeekDates(activeDoc) : { weekKey: '', dates: [] };
 
     // If active restaurant is selected, parse live DOM immediately.
@@ -852,20 +821,21 @@
 
     // Check cache when we already know weekKey and aren't forcing a refresh.
     if (!forceRefresh && weekKey) {
-      const cached = readWeekCache(studentKey, weekKey);
+      const cached = readWeekCache(studentKey, sessionSalt, weekKey);
       if (cached && cached.complete) {
         if (activeParsed && activeGroupId && activeRestId) {
           cached.restaurants[`${activeGroupId}:${activeRestId}`] = {
             reservations: activeParsed.reservations,
             updatedAt: Date.now()
           };
-          writeWeekCache(studentKey, weekKey, cached);
+          writeWeekCache(studentKey, sessionSalt, weekKey, cached);
         }
         return {
           weekKey: cached.weekKey,
           dates: cached.dates,
           reservations: flattenCacheRestaurants(cached),
-          fromCache: true
+          fromCache: true,
+          partialErrors: 0
         };
       }
     }
@@ -885,8 +855,9 @@
       };
     }
 
-    // Step 1: Resolve restaurants for all enabled groups (bounded concurrency).
+    // Step 1: Resolve restaurants for all enabled groups (bounded concurrency, error-isolated).
     let groupsDone = 0;
+    let failedGroups = 0;
     if (onProgress) {
       onProgress({
         phase: 'groups',
@@ -899,20 +870,32 @@
       groups,
       SCAN_CONCURRENCY,
       async (group) => {
-        const rests = await fetchRestaurantsByGroup(group.id, { force: forceRefresh, signal });
-        groupsDone += 1;
-        if (onProgress) {
-          onProgress({
-            phase: 'groups',
-            done: groupsDone,
-            total: groups.length,
-            label: `دریافت گروه‌ها (${groupsDone}/${groups.length})...`
-          });
+        try {
+          return await fetchRestaurantsByGroup(group.id, { force: forceRefresh, signal });
+        } catch (err) {
+          if (err && (err.name === 'AbortError' || err.message === 'SESSION_EXPIRED')) {
+            throw err;
+          }
+          failedGroups += 1;
+          return [];
+        } finally {
+          groupsDone += 1;
+          if (onProgress) {
+            onProgress({
+              phase: 'groups',
+              done: groupsDone,
+              total: groups.length,
+              label: `دریافت گروه‌ها (${groupsDone}/${groups.length})...`
+            });
+          }
         }
-        return rests;
       },
       signal
     );
+
+    if (failedGroups === groups.length && !activeParsed) {
+      throw new Error('ALL_GROUPS_FAILED');
+    }
 
     const targets = [];
     groups.forEach((group, gi) => {
@@ -935,6 +918,7 @@
     // Step 2: Fetch restaurants with bounded concurrency for current session week.
     let didFetchOther = false;
     let completed = 0;
+    let failedTargets = 0;
 
     async function processTarget({ group, rest }) {
       try {
@@ -972,7 +956,7 @@
       } catch (err) {
         if (err && err.name === 'AbortError') throw err;
         if (err && err.message === 'SESSION_EXPIRED') throw err;
-        // Skip single restaurant failure without aborting the rest of the scan.
+        failedTargets += 1;
       } finally {
         completed += 1;
         if (onProgress) {
@@ -992,7 +976,7 @@
       await processTarget(targets[0]);
       remainingTargets = targets.slice(1);
       if (cacheState.weekKey) {
-        const lateCached = readWeekCache(studentKey, cacheState.weekKey);
+        const lateCached = readWeekCache(studentKey, sessionSalt, cacheState.weekKey);
         if (lateCached && lateCached.complete) {
           if (didFetchOther && activeGroupId && activeRestId) {
             try {
@@ -1005,13 +989,18 @@
             weekKey: lateCached.weekKey,
             dates: lateCached.dates,
             reservations: flattenCacheRestaurants(lateCached),
-            fromCache: true
+            fromCache: true,
+            partialErrors: 0
           };
         }
       }
     }
 
     await runWithConcurrency(remainingTargets, SCAN_CONCURRENCY, processTarget, signal);
+
+    if (targets.length > 0 && failedTargets === targets.length && !activeParsed) {
+      throw new Error('ALL_TARGETS_FAILED');
+    }
 
     // Step 3: Re-sync server session with currently viewed restaurant (without touching DOM).
     if (didFetchOther && activeGroupId && activeRestId) {
@@ -1023,17 +1012,19 @@
       }
     }
 
-    cacheState.complete = true;
+    const totalErrors = failedGroups + failedTargets;
+    cacheState.complete = totalErrors === 0;
     cacheState.updatedAt = Date.now();
-    if (cacheState.weekKey) {
-      writeWeekCache(studentKey, cacheState.weekKey, cacheState);
+    if (cacheState.weekKey && cacheState.complete) {
+      writeWeekCache(studentKey, sessionSalt, cacheState.weekKey, cacheState);
     }
 
     return {
       weekKey: cacheState.weekKey,
       dates: cacheState.dates,
       reservations: flattenCacheRestaurants(cacheState),
-      fromCache: false
+      fromCache: false,
+      partialErrors: totalErrors
     };
   }
 
@@ -1046,15 +1037,7 @@
   async function switchSessionWeek(direction, groupId, restId, signal) {
     const endpoint = WEEK_ENDPOINTS[direction];
     if (!endpoint) throw new Error(`Unknown week direction: ${direction}`);
-    const res = await postForm(
-      endpoint,
-      {
-        personGroupId: String(groupId),
-        restId: String(restId),
-        isKiosk: 'false'
-      },
-      signal
-    );
+    const res = await postForm(endpoint, buildReservePayload(groupId, restId), signal);
     const html = await res.text();
     if (!html || (!html.includes('summeryTable') && !html.includes('MealDiv'))) {
       if (html.toLowerCase().includes('login') || html.toLowerCase().includes('password')) {
@@ -1064,16 +1047,17 @@
     return html;
   }
 
-  function updateSingleRestaurantInCache(studentKey, weekKey, groupId, restId, reservations) {
+  function updateSingleRestaurantInCache(studentKey, groups, weekKey, groupId, restId, reservations) {
     if (!weekKey || !groupId || !restId) return null;
-    const cached = readWeekCache(studentKey, weekKey);
+    const sessionSalt = getSessionSalt(groups);
+    const cached = readWeekCache(studentKey, sessionSalt, weekKey);
     if (!cached) return null;
     cached.restaurants[`${groupId}:${restId}`] = {
       reservations,
       updatedAt: Date.now()
     };
     cached.updatedAt = Date.now();
-    writeWeekCache(studentKey, weekKey, cached);
+    writeWeekCache(studentKey, sessionSalt, weekKey, cached);
     return {
       weekKey: cached.weekKey,
       dates: cached.dates,
@@ -1081,15 +1065,23 @@
     };
   }
 
+  function clearMemoryCaches() {
+    memoryRestLists.clear();
+  }
+
   root.UTDiningApi = {
+    buildGroupPayload,
+    buildReservePayload,
     fetchRestaurantsByGroup,
     fetchReservePage,
     switchSessionWeek,
+    getSessionSalt,
     readWeekCache,
     writeWeekCache,
     scanAllReservations,
     updateSingleRestaurantInCache,
-    runWithConcurrency
+    runWithConcurrency,
+    clearMemoryCaches
   };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
 
@@ -1100,7 +1092,7 @@
   const Api = window.UTDiningApi;
 
   const STORAGE_KEYS = {
-    DISABLED_GROUPS: 'utd_disabled_group_ids',
+    DISABLED_GROUP_NAMES: 'utd_disabled_group_names',
     UNIFIED_GRID_MODE: 'utd_unified_grid_mode',
     PANEL_COLLAPSED: 'utd_panel_collapsed',
     LAST_SNAPSHOT: 'utd_last_snapshot'
@@ -1111,7 +1103,7 @@
   const state = {
     studentKey: 'default',
     groups: [],
-    disabledGroupIds: new Set(),
+    disabledGroupNames: new Set(),
     unifiedGridMode: true,
     panelCollapsed: false,
     filterOpen: false,
@@ -1131,7 +1123,8 @@
   };
 
   function toPersianDigits(str) {
-    return String(str || '').replace(/\d/g, (d) => PERSIAN_DIGITS[Number(d)]);
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/\d/g, (d) => PERSIAN_DIGITS[Number(d)]);
   }
 
   function escapeHtml(str) {
@@ -1153,14 +1146,14 @@
     let data = {};
     if (hasChromeStorage()) {
       data = await chrome.storage.local.get([
-        STORAGE_KEYS.DISABLED_GROUPS,
+        STORAGE_KEYS.DISABLED_GROUP_NAMES,
         STORAGE_KEYS.UNIFIED_GRID_MODE,
         STORAGE_KEYS.PANEL_COLLAPSED
       ]);
     } else {
       try {
         for (const key of [
-          STORAGE_KEYS.DISABLED_GROUPS,
+          STORAGE_KEYS.DISABLED_GROUP_NAMES,
           STORAGE_KEYS.UNIFIED_GRID_MODE,
           STORAGE_KEYS.PANEL_COLLAPSED
         ]) {
@@ -1172,8 +1165,8 @@
       }
     }
 
-    if (Array.isArray(data[STORAGE_KEYS.DISABLED_GROUPS])) {
-      state.disabledGroupIds = new Set(data[STORAGE_KEYS.DISABLED_GROUPS].map(String));
+    if (Array.isArray(data[STORAGE_KEYS.DISABLED_GROUP_NAMES])) {
+      state.disabledGroupNames = new Set(data[STORAGE_KEYS.DISABLED_GROUP_NAMES].map(String));
     }
     if (typeof data[STORAGE_KEYS.UNIFIED_GRID_MODE] === 'boolean') {
       state.unifiedGridMode = data[STORAGE_KEYS.UNIFIED_GRID_MODE];
@@ -1203,7 +1196,7 @@
       dates: state.dates,
       reservations: state.reservations,
       groups: state.groups,
-      disabledGroupIds: Array.from(state.disabledGroupIds),
+      disabledGroupNames: Array.from(state.disabledGroupNames),
       activeGroupId: state.activeGroupId,
       activeRestId: state.activeRestId,
       scanning: state.scanning,
@@ -1213,7 +1206,7 @@
   }
 
   function getEnabledGroups() {
-    const enabled = state.groups.filter((g) => !state.disabledGroupIds.has(g.id));
+    const enabled = state.groups.filter((g) => !state.disabledGroupNames.has(g.name));
     return enabled.length > 0 ? enabled : state.groups;
   }
 
@@ -1314,6 +1307,8 @@
           if (otherItems.length === 1) {
             cell.setAttribute('data-utd-jump-group', otherItems[0].groupId);
             cell.setAttribute('data-utd-jump-rest', otherItems[0].restId);
+            cell.setAttribute('data-utd-jump-group-name', otherItems[0].groupName || '');
+            cell.setAttribute('data-utd-jump-rest-name', otherItems[0].restName || '');
           }
         }
 
@@ -1336,8 +1331,10 @@
         if (!td) return;
         const gId = td.getAttribute('data-utd-jump-group');
         const rId = td.getAttribute('data-utd-jump-rest');
+        const gName = td.getAttribute('data-utd-jump-group-name') || '';
+        const rName = td.getAttribute('data-utd-jump-rest-name') || '';
         if (gId && rId) {
-          jumpToRestaurant(gId, rId);
+          jumpToRestaurant(gId, rId, gName, rName);
         }
       });
     }
@@ -1543,22 +1540,24 @@
       if (card) {
         const gId = card.getAttribute('data-utd-jump-group');
         const rId = card.getAttribute('data-utd-jump-rest');
+        const gName = card.getAttribute('data-utd-jump-group-name') || '';
+        const rName = card.getAttribute('data-utd-jump-rest-name') || '';
         if (gId && rId) {
-          jumpToRestaurant(gId, rId);
+          jumpToRestaurant(gId, rId, gName, rName);
         }
       }
     });
 
     panel.addEventListener('change', (e) => {
-      const cb = e.target.closest('input[data-utd-group-id]');
+      const cb = e.target.closest('input[data-utd-group-name]');
       if (!cb) return;
-      const gId = cb.getAttribute('data-utd-group-id');
+      const gName = cb.getAttribute('data-utd-group-name');
       if (cb.checked) {
-        state.disabledGroupIds.delete(gId);
+        state.disabledGroupNames.delete(gName);
       } else {
-        state.disabledGroupIds.add(gId);
+        state.disabledGroupNames.add(gName);
       }
-      saveSetting(STORAGE_KEYS.DISABLED_GROUPS, Array.from(state.disabledGroupIds));
+      saveSetting(STORAGE_KEYS.DISABLED_GROUP_NAMES, Array.from(state.disabledGroupNames));
       runScan({ forceRefresh: cb.checked });
     });
 
@@ -1587,7 +1586,7 @@
             const cls = `utd-dot-${dotType === 'other' ? 'sent' : dotType}`;
             const jumpAttrs =
               items.length === 1
-                ? `data-utd-jump-group="${escapeHtml(items[0].groupId)}" data-utd-jump-rest="${escapeHtml(items[0].restId)}" style="cursor:pointer;"`
+                ? `data-utd-jump-group="${escapeHtml(items[0].groupId)}" data-utd-jump-rest="${escapeHtml(items[0].restId)}" data-utd-jump-group-name="${escapeHtml(items[0].groupName || '')}" data-utd-jump-rest-name="${escapeHtml(items[0].restName || '')}" style="cursor:pointer;"`
                 : '';
             const title = formatCellTooltip(items, nowInfo);
             return `<td><span class="utd-inline-dot ${cls}" ${jumpAttrs} title="${escapeHtml(title)}"></span></td>`;
@@ -1626,7 +1625,7 @@
     const panel = ensureSummaryPanel();
     const nowInfo = Parser.getTehranNowInfo();
     const visibleReservations = state.reservations.filter(
-      (r) => !state.disabledGroupIds.has(r.groupId)
+      (r) => !state.disabledGroupNames.has(r.groupName)
     );
 
     const mealOrder = { breakfast: 0, lunch: 1, dinner: 2 };
@@ -1654,11 +1653,11 @@
 
     const filterHtml = state.groups
       .map((g) => {
-        const checked = !state.disabledGroupIds.has(g.id) ? 'checked' : '';
+        const checked = !state.disabledGroupNames.has(g.name) ? 'checked' : '';
         return `
           <label class="utd-filter-label">
-            <input type="checkbox" data-utd-group-id="${escapeHtml(g.id)}" ${checked} />
-            <span>${escapeHtml(g.name)}</span>
+            <input type="checkbox" data-utd-group-name="${escapeHtml(g.name)}" ${checked} />
+            <span>${escapeHtml(toPersianDigits(g.name))}</span>
           </label>
         `;
       })
@@ -1688,6 +1687,8 @@
                     class="utd-res-card ${mealCls} ${isCurrent ? 'utd-is-current' : ''}"
                     data-utd-jump-group="${escapeHtml(r.groupId)}"
                     data-utd-jump-rest="${escapeHtml(r.restId)}"
+                    data-utd-jump-group-name="${escapeHtml(r.groupName || '')}"
+                    data-utd-jump-rest-name="${escapeHtml(r.restName || '')}"
                     title="کلیک برای رفتن به ${escapeHtml(r.groupName)} ← ${escapeHtml(r.restName)}">
                     <div class="utd-res-top">
                       <span class="utd-meal-pill">${escapeHtml(r.mealLabel)}</span>
@@ -1755,47 +1756,63 @@
     `;
   }
 
-  function waitForOption(selectEl, targetValue, timeoutMs = 6000) {
+  function findOptionByValueOrName(selectEl, targetValue, targetName) {
+    const opts = Array.from(selectEl.options || []);
+    const byVal = opts.find((o) => String(o.value) === String(targetValue));
+    if (byVal) return byVal;
+    if (targetName) {
+      const cleanTarget = Parser.cleanText(targetName);
+      return opts.find((o) => Parser.cleanText(o.textContent) === cleanTarget) || null;
+    }
+    return null;
+  }
+
+  function waitForOption(selectEl, targetValue, targetName = '', timeoutMs = 6000) {
     return new Promise((resolve) => {
-      const hasOption = () =>
-        Array.from(selectEl.options).some((o) => String(o.value) === String(targetValue));
-      if (hasOption()) {
-        resolve(true);
+      const getOpt = () => findOptionByValueOrName(selectEl, targetValue, targetName);
+      const existing = getOpt();
+      if (existing) {
+        resolve(existing);
         return;
       }
 
       const observer = new MutationObserver(() => {
-        if (hasOption()) {
+        const opt = getOpt();
+        if (opt) {
           clearTimeout(timer);
           observer.disconnect();
-          resolve(true);
+          resolve(opt);
         }
       });
 
       observer.observe(selectEl, { childList: true, subtree: true });
       const timer = setTimeout(() => {
         observer.disconnect();
-        resolve(hasOption());
+        resolve(getOpt());
       }, timeoutMs);
     });
   }
 
-  async function jumpToRestaurant(targetGroupId, targetRestId) {
+  async function jumpToRestaurant(targetGroupId, targetRestId, targetGroupName = '', targetRestName = '') {
     if (state.isJumping) return;
     const { groupSelect, restSelect } = Parser.findControls(document);
     if (!groupSelect || !restSelect) return;
 
     state.isJumping = true;
     try {
-      if (String(groupSelect.value) !== String(targetGroupId)) {
-        groupSelect.value = String(targetGroupId);
+      const groupOpt = findOptionByValueOrName(groupSelect, targetGroupId, targetGroupName);
+      if (!groupOpt) return;
+
+      if (String(groupSelect.value) !== String(groupOpt.value)) {
+        groupSelect.value = String(groupOpt.value);
         groupSelect.dispatchEvent(new Event('change', { bubbles: true }));
-        const ready = await waitForOption(restSelect, targetRestId, 6000);
-        if (!ready) return;
+        const readyOpt = await waitForOption(restSelect, targetRestId, targetRestName, 6000);
+        if (!readyOpt) return;
       }
 
-      if (String(restSelect.value) !== String(targetRestId)) {
-        restSelect.value = String(targetRestId);
+      const restOpt = findOptionByValueOrName(restSelect, targetRestId, targetRestName);
+      if (restOpt && String(restSelect.value) !== String(restOpt.value)) {
+        restSelect.value = String(restOpt.value);
         restSelect.dispatchEvent(new Event('change', { bubbles: true }));
       }
     } finally {
@@ -1838,6 +1855,7 @@
 
     const updated = Api.updateSingleRestaurantInCache(
       state.studentKey,
+      state.groups,
       parsed.weekKey,
       state.activeGroupId,
       state.activeRestId,
@@ -1872,6 +1890,10 @@
     updateNativeSummaryGrid();
     saveSnapshotForPopup();
 
+    if (forceRefresh && Api.clearMemoryCaches) {
+      Api.clearMemoryCaches();
+    }
+
     try {
       const result = await Api.scanAllReservations({
         studentKey: state.studentKey,
@@ -1898,10 +1920,14 @@
       if (controller.signal.aborted) return;
 
       state.weekKey = result.weekKey || state.weekKey;
-      state.completedWeekKey = state.weekKey;
+      state.completedWeekKey = result.partialErrors ? '' : state.weekKey;
       state.dates = result.dates && result.dates.length ? result.dates : state.dates;
       state.reservations = result.reservations;
       state.scanning = false;
+      state.errorText =
+        result.partialErrors > 0
+          ? `اطلاعات ${toPersianDigits(result.partialErrors)} مورد دریافت نشد؛ بقیه رزروها نمایش داده شدند.`
+          : '';
       state.progressText = result.fromCache ? 'بارگذاری از حافظه موقت' : 'به‌روزرسانی کامل شد';
       renderSummaryPanel();
       updateNativeSummaryGrid();
@@ -1913,7 +1939,7 @@
       state.errorText =
         err && err.message === 'SESSION_EXPIRED'
           ? 'نشست کاربری شما منقضی شده است؛ لطفاً صفحه را رفرش کنید و دوباره وارد شوید.'
-          : 'خطا در دریافت اطلاعات برخی سلف‌ها. دکمه به‌روزرسانی را امتحان کنید.';
+          : 'خطا در دریافت اطلاعات سلف‌ها. صفحه را رفرش کنید یا دکمه به‌روزرسانی را بزنید.';
       renderSummaryPanel();
       saveSnapshotForPopup();
     }
@@ -1964,7 +1990,14 @@
       const relevant = mutations.some((m) => {
         const t = m.target;
         if (!t || !t.closest) return false;
-        if (t.closest('#utd-summary-panel') || t.closest('.utd-grid-controls')) return false;
+        if (
+          t.closest('#utd-summary-panel') ||
+          t.closest('.utd-grid-controls') ||
+          t.closest('.reservation-captcha') ||
+          t.closest('.LBD_CaptchaDiv')
+        ) {
+          return false;
+        }
         if (t.classList && t.classList.contains('utd-tooltip-rich')) return false;
         return true;
       });
@@ -2010,7 +2043,7 @@
           dates: state.dates,
           reservations: state.reservations,
           groups: state.groups,
-          disabledGroupIds: Array.from(state.disabledGroupIds),
+          disabledGroupNames: Array.from(state.disabledGroupNames),
           scanning: state.scanning,
           progressText: state.progressText
         });

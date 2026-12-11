@@ -6,14 +6,15 @@
   const PERSIAN_DIGITS = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
 
   const STORAGE_KEYS = {
-    DISABLED_GROUPS: 'utd_disabled_group_ids',
+    DISABLED_GROUP_NAMES: 'utd_disabled_group_names',
     LAST_SNAPSHOT: 'utd_last_snapshot'
   };
 
   let currentActiveTab = null;
 
   function toPersianDigits(str) {
-    return String(str || '').replace(/\d/g, (d) => PERSIAN_DIGITS[Number(d)]);
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/\d/g, (d) => PERSIAN_DIGITS[Number(d)]);
   }
 
   function escapeHtml(str) {
@@ -51,8 +52,8 @@
       return;
     }
 
-    const disabledSet = new Set((snapshot.disabledGroupIds || []).map(String));
-    const visible = snapshot.reservations.filter((r) => !disabledSet.has(String(r.groupId)));
+    const disabledSet = new Set((snapshot.disabledGroupNames || []).map(String));
+    const visible = snapshot.reservations.filter((r) => !disabledSet.has(String(r.groupName)));
 
     const dates = snapshot.dates || [];
     const rangeText =
@@ -127,10 +128,10 @@
       filtersSection.hidden = false;
       filtersList.innerHTML = groups
         .map((g) => {
-          const checked = !disabledSet.has(String(g.id)) ? 'checked' : '';
+          const checked = !disabledSet.has(String(g.name)) ? 'checked' : '';
           return `
             <label class="filter-item">
-              <input type="checkbox" data-group-id="${escapeHtml(g.id)}" ${checked} />
+              <input type="checkbox" data-group-name="${escapeHtml(g.name)}" ${checked} />
               <span>${escapeHtml(toPersianDigits(g.name))}</span>
             </label>
           `;
@@ -178,11 +179,11 @@
     });
 
     document.getElementById('filters-list').addEventListener('change', async (e) => {
-      const cb = e.target.closest('input[data-group-id]');
+      const cb = e.target.closest('input[data-group-name]');
       if (!cb) return;
-      const checkboxes = Array.from(document.querySelectorAll('#filters-list input[data-group-id]'));
-      const disabled = checkboxes.filter((c) => !c.checked).map((c) => c.getAttribute('data-group-id'));
-      await chrome.storage.local.set({ [STORAGE_KEYS.DISABLED_GROUPS]: disabled });
+      const checkboxes = Array.from(document.querySelectorAll('#filters-list input[data-group-name]'));
+      const disabled = checkboxes.filter((c) => !c.checked).map((c) => c.getAttribute('data-group-name'));
+      await chrome.storage.local.set({ [STORAGE_KEYS.DISABLED_GROUP_NAMES]: disabled });
       if (currentActiveTab) {
         await chrome.tabs.sendMessage(currentActiveTab.id, { type: 'UTD_SETTINGS_CHANGED' }).catch(() => {});
       }

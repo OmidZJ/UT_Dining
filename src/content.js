@@ -5,7 +5,7 @@
   const Api = window.UTDiningApi;
 
   const STORAGE_KEYS = {
-    DISABLED_GROUPS: 'utd_disabled_group_ids',
+    DISABLED_GROUP_NAMES: 'utd_disabled_group_names',
     UNIFIED_GRID_MODE: 'utd_unified_grid_mode',
     PANEL_COLLAPSED: 'utd_panel_collapsed',
     LAST_SNAPSHOT: 'utd_last_snapshot'
@@ -16,7 +16,7 @@
   const state = {
     studentKey: 'default',
     groups: [],
-    disabledGroupIds: new Set(),
+    disabledGroupNames: new Set(),
     unifiedGridMode: true,
     panelCollapsed: false,
     filterOpen: false,
@@ -36,7 +36,8 @@
   };
 
   function toPersianDigits(str) {
-    return String(str || '').replace(/\d/g, (d) => PERSIAN_DIGITS[Number(d)]);
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/\d/g, (d) => PERSIAN_DIGITS[Number(d)]);
   }
 
   function escapeHtml(str) {
@@ -58,14 +59,14 @@
     let data = {};
     if (hasChromeStorage()) {
       data = await chrome.storage.local.get([
-        STORAGE_KEYS.DISABLED_GROUPS,
+        STORAGE_KEYS.DISABLED_GROUP_NAMES,
         STORAGE_KEYS.UNIFIED_GRID_MODE,
         STORAGE_KEYS.PANEL_COLLAPSED
       ]);
     } else {
       try {
         for (const key of [
-          STORAGE_KEYS.DISABLED_GROUPS,
+          STORAGE_KEYS.DISABLED_GROUP_NAMES,
           STORAGE_KEYS.UNIFIED_GRID_MODE,
           STORAGE_KEYS.PANEL_COLLAPSED
         ]) {
@@ -77,8 +78,8 @@
       }
     }
 
-    if (Array.isArray(data[STORAGE_KEYS.DISABLED_GROUPS])) {
-      state.disabledGroupIds = new Set(data[STORAGE_KEYS.DISABLED_GROUPS].map(String));
+    if (Array.isArray(data[STORAGE_KEYS.DISABLED_GROUP_NAMES])) {
+      state.disabledGroupNames = new Set(data[STORAGE_KEYS.DISABLED_GROUP_NAMES].map(String));
     }
     if (typeof data[STORAGE_KEYS.UNIFIED_GRID_MODE] === 'boolean') {
       state.unifiedGridMode = data[STORAGE_KEYS.UNIFIED_GRID_MODE];
@@ -108,7 +109,7 @@
       dates: state.dates,
       reservations: state.reservations,
       groups: state.groups,
-      disabledGroupIds: Array.from(state.disabledGroupIds),
+      disabledGroupNames: Array.from(state.disabledGroupNames),
       activeGroupId: state.activeGroupId,
       activeRestId: state.activeRestId,
       scanning: state.scanning,
@@ -118,7 +119,7 @@
   }
 
   function getEnabledGroups() {
-    const enabled = state.groups.filter((g) => !state.disabledGroupIds.has(g.id));
+    const enabled = state.groups.filter((g) => !state.disabledGroupNames.has(g.name));
     return enabled.length > 0 ? enabled : state.groups;
   }
 
@@ -219,6 +220,8 @@
           if (otherItems.length === 1) {
             cell.setAttribute('data-utd-jump-group', otherItems[0].groupId);
             cell.setAttribute('data-utd-jump-rest', otherItems[0].restId);
+            cell.setAttribute('data-utd-jump-group-name', otherItems[0].groupName || '');
+            cell.setAttribute('data-utd-jump-rest-name', otherItems[0].restName || '');
           }
         }
 
@@ -241,8 +244,10 @@
         if (!td) return;
         const gId = td.getAttribute('data-utd-jump-group');
         const rId = td.getAttribute('data-utd-jump-rest');
+        const gName = td.getAttribute('data-utd-jump-group-name') || '';
+        const rName = td.getAttribute('data-utd-jump-rest-name') || '';
         if (gId && rId) {
-          jumpToRestaurant(gId, rId);
+          jumpToRestaurant(gId, rId, gName, rName);
         }
       });
     }
@@ -448,22 +453,24 @@
       if (card) {
         const gId = card.getAttribute('data-utd-jump-group');
         const rId = card.getAttribute('data-utd-jump-rest');
+        const gName = card.getAttribute('data-utd-jump-group-name') || '';
+        const rName = card.getAttribute('data-utd-jump-rest-name') || '';
         if (gId && rId) {
-          jumpToRestaurant(gId, rId);
+          jumpToRestaurant(gId, rId, gName, rName);
         }
       }
     });
 
     panel.addEventListener('change', (e) => {
-      const cb = e.target.closest('input[data-utd-group-id]');
+      const cb = e.target.closest('input[data-utd-group-name]');
       if (!cb) return;
-      const gId = cb.getAttribute('data-utd-group-id');
+      const gName = cb.getAttribute('data-utd-group-name');
       if (cb.checked) {
-        state.disabledGroupIds.delete(gId);
+        state.disabledGroupNames.delete(gName);
       } else {
-        state.disabledGroupIds.add(gId);
+        state.disabledGroupNames.add(gName);
       }
-      saveSetting(STORAGE_KEYS.DISABLED_GROUPS, Array.from(state.disabledGroupIds));
+      saveSetting(STORAGE_KEYS.DISABLED_GROUP_NAMES, Array.from(state.disabledGroupNames));
       runScan({ forceRefresh: cb.checked });
     });
 
@@ -492,7 +499,7 @@
             const cls = `utd-dot-${dotType === 'other' ? 'sent' : dotType}`;
             const jumpAttrs =
               items.length === 1
-                ? `data-utd-jump-group="${escapeHtml(items[0].groupId)}" data-utd-jump-rest="${escapeHtml(items[0].restId)}" style="cursor:pointer;"`
+                ? `data-utd-jump-group="${escapeHtml(items[0].groupId)}" data-utd-jump-rest="${escapeHtml(items[0].restId)}" data-utd-jump-group-name="${escapeHtml(items[0].groupName || '')}" data-utd-jump-rest-name="${escapeHtml(items[0].restName || '')}" style="cursor:pointer;"`
                 : '';
             const title = formatCellTooltip(items, nowInfo);
             return `<td><span class="utd-inline-dot ${cls}" ${jumpAttrs} title="${escapeHtml(title)}"></span></td>`;
@@ -531,7 +538,7 @@
     const panel = ensureSummaryPanel();
     const nowInfo = Parser.getTehranNowInfo();
     const visibleReservations = state.reservations.filter(
-      (r) => !state.disabledGroupIds.has(r.groupId)
+      (r) => !state.disabledGroupNames.has(r.groupName)
     );
 
     const mealOrder = { breakfast: 0, lunch: 1, dinner: 2 };
@@ -559,11 +566,11 @@
 
     const filterHtml = state.groups
       .map((g) => {
-        const checked = !state.disabledGroupIds.has(g.id) ? 'checked' : '';
+        const checked = !state.disabledGroupNames.has(g.name) ? 'checked' : '';
         return `
           <label class="utd-filter-label">
-            <input type="checkbox" data-utd-group-id="${escapeHtml(g.id)}" ${checked} />
-            <span>${escapeHtml(g.name)}</span>
+            <input type="checkbox" data-utd-group-name="${escapeHtml(g.name)}" ${checked} />
+            <span>${escapeHtml(toPersianDigits(g.name))}</span>
           </label>
         `;
       })
@@ -593,6 +600,8 @@
                     class="utd-res-card ${mealCls} ${isCurrent ? 'utd-is-current' : ''}"
                     data-utd-jump-group="${escapeHtml(r.groupId)}"
                     data-utd-jump-rest="${escapeHtml(r.restId)}"
+                    data-utd-jump-group-name="${escapeHtml(r.groupName || '')}"
+                    data-utd-jump-rest-name="${escapeHtml(r.restName || '')}"
                     title="کلیک برای رفتن به ${escapeHtml(r.groupName)} ← ${escapeHtml(r.restName)}">
                     <div class="utd-res-top">
                       <span class="utd-meal-pill">${escapeHtml(r.mealLabel)}</span>
@@ -660,47 +669,63 @@
     `;
   }
 
-  function waitForOption(selectEl, targetValue, timeoutMs = 6000) {
+  function findOptionByValueOrName(selectEl, targetValue, targetName) {
+    const opts = Array.from(selectEl.options || []);
+    const byVal = opts.find((o) => String(o.value) === String(targetValue));
+    if (byVal) return byVal;
+    if (targetName) {
+      const cleanTarget = Parser.cleanText(targetName);
+      return opts.find((o) => Parser.cleanText(o.textContent) === cleanTarget) || null;
+    }
+    return null;
+  }
+
+  function waitForOption(selectEl, targetValue, targetName = '', timeoutMs = 6000) {
     return new Promise((resolve) => {
-      const hasOption = () =>
-        Array.from(selectEl.options).some((o) => String(o.value) === String(targetValue));
-      if (hasOption()) {
-        resolve(true);
+      const getOpt = () => findOptionByValueOrName(selectEl, targetValue, targetName);
+      const existing = getOpt();
+      if (existing) {
+        resolve(existing);
         return;
       }
 
       const observer = new MutationObserver(() => {
-        if (hasOption()) {
+        const opt = getOpt();
+        if (opt) {
           clearTimeout(timer);
           observer.disconnect();
-          resolve(true);
+          resolve(opt);
         }
       });
 
       observer.observe(selectEl, { childList: true, subtree: true });
       const timer = setTimeout(() => {
         observer.disconnect();
-        resolve(hasOption());
+        resolve(getOpt());
       }, timeoutMs);
     });
   }
 
-  async function jumpToRestaurant(targetGroupId, targetRestId) {
+  async function jumpToRestaurant(targetGroupId, targetRestId, targetGroupName = '', targetRestName = '') {
     if (state.isJumping) return;
     const { groupSelect, restSelect } = Parser.findControls(document);
     if (!groupSelect || !restSelect) return;
 
     state.isJumping = true;
     try {
-      if (String(groupSelect.value) !== String(targetGroupId)) {
-        groupSelect.value = String(targetGroupId);
+      const groupOpt = findOptionByValueOrName(groupSelect, targetGroupId, targetGroupName);
+      if (!groupOpt) return;
+
+      if (String(groupSelect.value) !== String(groupOpt.value)) {
+        groupSelect.value = String(groupOpt.value);
         groupSelect.dispatchEvent(new Event('change', { bubbles: true }));
-        const ready = await waitForOption(restSelect, targetRestId, 6000);
-        if (!ready) return;
+        const readyOpt = await waitForOption(restSelect, targetRestId, targetRestName, 6000);
+        if (!readyOpt) return;
       }
 
-      if (String(restSelect.value) !== String(targetRestId)) {
-        restSelect.value = String(targetRestId);
+      const restOpt = findOptionByValueOrName(restSelect, targetRestId, targetRestName);
+      if (restOpt && String(restSelect.value) !== String(restOpt.value)) {
+        restSelect.value = String(restOpt.value);
         restSelect.dispatchEvent(new Event('change', { bubbles: true }));
       }
     } finally {
@@ -743,6 +768,7 @@
 
     const updated = Api.updateSingleRestaurantInCache(
       state.studentKey,
+      state.groups,
       parsed.weekKey,
       state.activeGroupId,
       state.activeRestId,
@@ -777,6 +803,10 @@
     updateNativeSummaryGrid();
     saveSnapshotForPopup();
 
+    if (forceRefresh && Api.clearMemoryCaches) {
+      Api.clearMemoryCaches();
+    }
+
     try {
       const result = await Api.scanAllReservations({
         studentKey: state.studentKey,
@@ -803,10 +833,14 @@
       if (controller.signal.aborted) return;
 
       state.weekKey = result.weekKey || state.weekKey;
-      state.completedWeekKey = state.weekKey;
+      state.completedWeekKey = result.partialErrors ? '' : state.weekKey;
       state.dates = result.dates && result.dates.length ? result.dates : state.dates;
       state.reservations = result.reservations;
       state.scanning = false;
+      state.errorText =
+        result.partialErrors > 0
+          ? `اطلاعات ${toPersianDigits(result.partialErrors)} مورد دریافت نشد؛ بقیه رزروها نمایش داده شدند.`
+          : '';
       state.progressText = result.fromCache ? 'بارگذاری از حافظه موقت' : 'به‌روزرسانی کامل شد';
       renderSummaryPanel();
       updateNativeSummaryGrid();
@@ -818,7 +852,7 @@
       state.errorText =
         err && err.message === 'SESSION_EXPIRED'
           ? 'نشست کاربری شما منقضی شده است؛ لطفاً صفحه را رفرش کنید و دوباره وارد شوید.'
-          : 'خطا در دریافت اطلاعات برخی سلف‌ها. دکمه به‌روزرسانی را امتحان کنید.';
+          : 'خطا در دریافت اطلاعات سلف‌ها. صفحه را رفرش کنید یا دکمه به‌روزرسانی را بزنید.';
       renderSummaryPanel();
       saveSnapshotForPopup();
     }
@@ -869,7 +903,14 @@
       const relevant = mutations.some((m) => {
         const t = m.target;
         if (!t || !t.closest) return false;
-        if (t.closest('#utd-summary-panel') || t.closest('.utd-grid-controls')) return false;
+        if (
+          t.closest('#utd-summary-panel') ||
+          t.closest('.utd-grid-controls') ||
+          t.closest('.reservation-captcha') ||
+          t.closest('.LBD_CaptchaDiv')
+        ) {
+          return false;
+        }
         if (t.classList && t.classList.contains('utd-tooltip-rich')) return false;
         return true;
       });
@@ -915,7 +956,7 @@
           dates: state.dates,
           reservations: state.reservations,
           groups: state.groups,
-          disabledGroupIds: Array.from(state.disabledGroupIds),
+          disabledGroupNames: Array.from(state.disabledGroupNames),
           scanning: state.scanning,
           progressText: state.progressText
         });
